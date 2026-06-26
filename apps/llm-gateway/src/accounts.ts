@@ -3,8 +3,18 @@ export interface AccountDescriptor {
   provider: string;
   label: string;
   token: string;
+  authType?: "api-key" | "bearer";
   refreshToken?: string;
   expiresAt?: string;
+}
+
+function isUnsupportedClaudeOAuthAccount(account: AccountDescriptor): boolean {
+  return (
+    account.provider === "anthropic" &&
+    (account.authType === "bearer" ||
+      account.id === "claude-oauth" ||
+      account.token.startsWith("sk-ant-oat"))
+  );
 }
 
 function parse(): AccountDescriptor[] {
@@ -13,7 +23,15 @@ function parse(): AccountDescriptor[] {
   const list = JSON.parse(raw) as unknown;
   if (!Array.isArray(list) || list.length === 0)
     throw new Error("GATEWAY_ACCOUNTS must be a non-empty JSON array");
-  return list as AccountDescriptor[];
+  const accounts = (list as AccountDescriptor[]).filter(
+    (account) => !isUnsupportedClaudeOAuthAccount(account),
+  );
+  if (accounts.length === 0) {
+    throw new Error(
+      "GATEWAY_ACCOUNTS has no supported accounts: Claude Code OAuth is not a supported upstream transport",
+    );
+  }
+  return accounts;
 }
 
 let _accounts: AccountDescriptor[] | null = null;

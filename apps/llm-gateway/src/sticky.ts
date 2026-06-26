@@ -86,6 +86,7 @@ interface SessionEntry {
   accountId: string;
   token: string;
   provider: string;
+  authType?: AccountDescriptor["authType"];
 }
 
 const _sessions = new Map<string, SessionEntry>();
@@ -149,15 +150,18 @@ export async function lookupToken(gatewayToken: string): Promise<SessionEntry | 
 
   const existing = await readSticky();
   const accountId = existing[sessionId];
-  if (accountId === undefined) return undefined;
-  const account = findAccount(accountId);
-  if (!account) return undefined;
+  let account = accountId === undefined ? undefined : findAccount(accountId);
+  if (!account) {
+    account = selectAccount();
+    await writeSticky(sessionId, account.id);
+  }
 
   const entry = {
     gatewayToken,
     accountId: account.id,
     token: account.token,
     provider: account.provider,
+    ...(account.authType ? { authType: account.authType } : {}),
   };
   _sessions.set(gatewayToken, entry);
   return entry;
@@ -189,8 +193,12 @@ export async function acquireSession(sessionId: string): Promise<SessionResult> 
   const boundId = existing[sessionId];
   if (boundId !== undefined) {
     const found = findAccount(boundId);
-    if (!found) throw new Error(`sticky account ${boundId} not found in GATEWAY_ACCOUNTS`);
-    account = found;
+    if (found) {
+      account = found;
+    } else {
+      account = selectAccount();
+      await writeSticky(sessionId, account.id);
+    }
   } else {
     account = selectAccount();
     await writeSticky(sessionId, account.id);
@@ -202,6 +210,7 @@ export async function acquireSession(sessionId: string): Promise<SessionResult> 
     accountId: account.id,
     token: account.token,
     provider: account.provider,
+    ...(account.authType ? { authType: account.authType } : {}),
   });
 
   return { gatewayToken, accountId: account.id };

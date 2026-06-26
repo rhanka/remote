@@ -17,18 +17,92 @@
  */
 
 import type { Context } from "hono";
+import {
+  CODEX_RESPONSES_URL,
+  mapCodexReasoningEffort,
+  prepareCodexResponsesRequest,
+  type CodexResponsesRequestInput,
+} from "@sentropic/llm-gateway";
 import { refreshOAuthToken } from "./accounts.js";
 import { updateSessionToken } from "./sticky.js";
 
 const OPENAI_BASE =
   process.env.OPENAI_UPSTREAM_URL ?? "https://api.openai.com";
 
-// Codex ChatGPT Pro OAuth transport (chatgpt.com/backend-api, no model.request scope needed)
-const CODEX_RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses";
+const DEFAULT_CODEX_MAX_INPUT_CHARS = 200_000;
+const CODEX_CONTEXT_TRUNCATION_NOTICE =
+  "[llm-gateway: older Claude Code transcript omitted to fit the Codex upstream context window.]";
 
 /** True if token is a ChatGPT Pro OAuth JWT (3-part base64url), not an sk-... API key. */
 function isCodexOAuthToken(token: string): boolean {
   return !token.startsWith("sk-") && token.split(".").length === 3;
+}
+
+const TRANSIENT_UPSTREAM_ERROR_CODES = new Set([
+  "EAI_AGAIN",
+  "ECONNRESET",
+  "ETIMEDOUT",
+  "UND_ERR_CONNECT_TIMEOUT",
+  "UND_ERR_HEADERS_TIMEOUT",
+  "UND_ERR_SOCKET",
+]);
+
+const UPSTREAM_RETRY_DELAYS_MS = process.env.NODE_ENV === "test" ? [0, 0] : [250, 1000];
+
+function abortError(err: unknown): boolean {
+  return (err as { name?: string }).name === "AbortError";
+}
+
+function upstreamErrorCause(err: unknown): { code?: string; hostname?: string } | undefined {
+  const candidate = err as {
+    code?: string;
+    hostname?: string;
+    cause?: { code?: string; hostname?: string };
+  };
+  if (candidate.code || candidate.hostname) return candidate;
+  return candidate.cause;
+}
+
+function upstreamFetchErrorMessage(err: unknown): string {
+  const cause = upstreamErrorCause(err);
+  if (cause?.code && cause.hostname) return `${cause.code} ${cause.hostname}`;
+  if (cause?.code) return cause.code;
+  if (err instanceof Error && err.message) return err.message;
+  return "unknown upstream fetch error";
+}
+
+function isTransientUpstreamError(err: unknown): boolean {
+  const code = upstreamErrorCause(err)?.code;
+  return !!code && TRANSIENT_UPSTREAM_ERROR_CODES.has(code);
+}
+
+function anthropicGatewayError(message: string): {
+  type: "error";
+  error: { type: "api_error"; message: string };
+} {
+  return { type: "error", error: { type: "api_error", message } };
+}
+
+async function sleep(ms: number): Promise<void> {
+  if (ms <= 0) return;
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function fetchUpstreamWithRetry(fetcher: () => Promise<Response>): Promise<Response> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await fetcher();
+    } catch (err) {
+      if (
+        abortError(err) ||
+        !isTransientUpstreamError(err) ||
+        attempt >= UPSTREAM_RETRY_DELAYS_MS.length
+      ) {
+        throw err;
+      }
+      await sleep(UPSTREAM_RETRY_DELAYS_MS[attempt] ?? 0);
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -36,6 +110,8 @@ function isCodexOAuthToken(token: string): boolean {
 // ---------------------------------------------------------------------------
 
 const DEFAULT_MODEL_MAP: Record<string, string> = {
+  "gpt-5.5": "gpt-5.5",
+  "gpt-5.3-codex-spark": "gpt-5.3-codex-spark",
   "claude-opus-4-8": "gpt-5.5",
   "claude-opus-4-7": "gpt-5.5",
   "claude-opus-4-6": "gpt-5.5",
@@ -55,6 +131,7 @@ function modelMap(): Record<string, string> {
 }
 
 export function mapModel(anthropicModel: string): string {
+  if (anthropicModel.startsWith("gpt-")) return anthropicModel;
   return modelMap()[anthropicModel] ?? "gpt-5.5";
 }
 
@@ -241,10 +318,8 @@ function toCodexInput(messages: AntMessage[]): unknown[] {
   return items;
 }
 
-function codexEffort(budgetTokens: number): "high" | "medium" | "low" {
-  if (budgetTokens >= 25_000) return "high";
-  if (budgetTokens >= 8_000) return "medium";
-  return "low";
+function codexEffort(budgetTokens: number): string {
+  return mapCodexReasoningEffort(budgetToEffort(budgetTokens)) ?? "low";
 }
 
 export function toCodexRequest(body: AntRequest): Record<string, unknown> {
@@ -273,6 +348,102 @@ export function toCodexRequest(body: AntRequest): Record<string, unknown> {
   }
 
   return req;
+}
+
+function codexMaxInputChars(): number {
+  const configured = Number.parseInt(process.env.CODEX_MAX_INPUT_CHARS ?? "", 10);
+  return Number.isFinite(configured) && configured > 0
+    ? configured
+    : DEFAULT_CODEX_MAX_INPUT_CHARS;
+}
+
+function anthropicInputChars(body: AntRequest): number {
+  return JSON.stringify({ system: body.system, messages: body.messages }).length;
+}
+
+function trimTextTail(text: string, budget: number): string {
+  if (text.length <= budget) return text;
+  if (budget <= CODEX_CONTEXT_TRUNCATION_NOTICE.length + 8) {
+    return CODEX_CONTEXT_TRUNCATION_NOTICE.slice(0, Math.max(0, budget));
+  }
+  const prefix = `${CODEX_CONTEXT_TRUNCATION_NOTICE}\n\n`;
+  return prefix + text.slice(-(budget - prefix.length));
+}
+
+function trimContentTail(
+  content: string | AntContentBlock[],
+  budget: number,
+): string | AntContentBlock[] {
+  if (typeof content === "string") return trimTextTail(content, budget);
+
+  const kept: AntContentBlock[] = [];
+  let remaining = budget;
+  for (let i = content.length - 1; i >= 0; i -= 1) {
+    const block = content[i]!;
+    const size = JSON.stringify(block).length;
+    if (size <= remaining) {
+      kept.unshift(block);
+      remaining -= size;
+      continue;
+    }
+    if (block.type === "text" && remaining > CODEX_CONTEXT_TRUNCATION_NOTICE.length + 32) {
+      kept.unshift({
+        ...block,
+        text: trimTextTail((block as AntTextBlock).text, remaining),
+      } as AntTextBlock);
+    }
+    break;
+  }
+  return kept.length > 0 ? kept : [{ type: "text", text: CODEX_CONTEXT_TRUNCATION_NOTICE }];
+}
+
+function stripLeadingOrphanToolResults(messages: AntMessage[]): AntMessage[] {
+  if (messages.length === 0) return messages;
+  const first = messages[0]!;
+  if (first.role !== "user" || !Array.isArray(first.content)) return messages;
+
+  const filtered = first.content.filter((block) => block.type !== "tool_result");
+  if (filtered.length === first.content.length) return messages;
+  if (filtered.length === 0) return messages.slice(1);
+  return [{ ...first, content: filtered }, ...messages.slice(1)];
+}
+
+export function trimCodexBodyForContext(
+  body: AntRequest,
+  maxChars = codexMaxInputChars(),
+): { body: AntRequest; trimmed: boolean; beforeChars: number; afterChars: number } {
+  const beforeChars = anthropicInputChars(body);
+  if (beforeChars <= maxChars) {
+    return { body, trimmed: false, beforeChars, afterChars: beforeChars };
+  }
+
+  const notice: AntMessage = { role: "user", content: CODEX_CONTEXT_TRUNCATION_NOTICE };
+  const systemChars = JSON.stringify(body.system ?? "").length;
+  const noticeChars = JSON.stringify(notice).length;
+  let remaining = Math.max(1024, maxChars - systemChars - noticeChars);
+  const kept: AntMessage[] = [];
+
+  for (let i = body.messages.length - 1; i >= 0; i -= 1) {
+    const message = body.messages[i]!;
+    const messageChars = JSON.stringify(message).length;
+    if (messageChars <= remaining) {
+      kept.unshift(message);
+      remaining -= messageChars;
+      continue;
+    }
+    if (kept.length === 0 && remaining > 1024) {
+      kept.unshift({ ...message, content: trimContentTail(message.content, remaining) });
+    }
+    break;
+  }
+
+  const trimmedMessages = stripLeadingOrphanToolResults(kept);
+  const trimmedBody: AntRequest = {
+    ...body,
+    messages: [notice, ...trimmedMessages],
+  };
+  const afterChars = anthropicInputChars(trimmedBody);
+  return { body: trimmedBody, trimmed: true, beforeChars, afterChars };
 }
 
 // ---------------------------------------------------------------------------
@@ -375,6 +546,23 @@ export function toAnthropicResponse(
 
 function sseEvent(event: string, data: unknown): string {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
+function closeStreamWithGatewayError(
+  controller: ReadableStreamDefaultController<Uint8Array>,
+  enc: TextEncoder,
+  message: string,
+): void {
+  try {
+    controller.enqueue(enc.encode(sseEvent("error", anthropicGatewayError(message))));
+  } catch {
+    // The downstream client may already be gone.
+  }
+  try {
+    controller.close();
+  } catch {
+    // The stream may already be closed or errored.
+  }
 }
 
 type OAIStreamChunk = {
@@ -546,7 +734,11 @@ export function translateOpenAIStreamToAnthropic(
         emit(sseEvent("message_stop", { type: "message_stop" }));
         controller.close();
       } catch (err) {
-        controller.error(err);
+        closeStreamWithGatewayError(
+          controller,
+          enc,
+          `Upstream stream failed: ${upstreamFetchErrorMessage(err)}`,
+        );
       } finally {
         reader.releaseLock();
       }
@@ -709,7 +901,10 @@ export function translateCodexStreamToAnthropic(
               }
 
               case "response.failed": {
-                emit(sseEvent("message_stop", { type: "message_stop" }));
+                emit(sseEvent("error", {
+                  type: "error",
+                  error: { type: "api_error", message: codexFailureMessage(data) },
+                }));
                 controller.close();
                 return;
               }
@@ -737,12 +932,165 @@ export function translateCodexStreamToAnthropic(
         emit(sseEvent("message_stop", { type: "message_stop" }));
         controller.close();
       } catch (err) {
-        controller.error(err);
+        closeStreamWithGatewayError(
+          controller,
+          enc,
+          `Upstream stream failed: ${upstreamFetchErrorMessage(err)}`,
+        );
       } finally {
         reader.releaseLock();
       }
     },
   });
+}
+
+function codexFailureMessage(data: Record<string, unknown>): string {
+  const response = data.response as Record<string, unknown> | undefined;
+  const error =
+    (data.error as Record<string, unknown> | undefined) ??
+    (response?.error as Record<string, unknown> | undefined);
+  const message = error?.message ?? error?.code ?? response?.status;
+  return typeof message === "string" && message
+    ? message
+    : "Codex upstream response failed";
+}
+
+export async function codexStreamToAnthropicResponse(
+  codexStream: ReadableStream<Uint8Array>,
+  originalModel: string,
+  messageId: string,
+  estimatedInputTokens: number,
+): Promise<Record<string, unknown>> {
+  type Block =
+    | { type: "text"; idx: number; text: string }
+    | { type: "tool"; idx: number; id: string; name: string; args: string };
+
+  const reader = codexStream.getReader();
+  const blockMap = new Map<number, Block>();
+  let nextBlockIdx = 0;
+  let outputTokens = 0;
+  let buf = "";
+  let currentEvent = "";
+
+  const ensureTextBlock = (outputIndex: number): Extract<Block, { type: "text" }> => {
+    const existing = blockMap.get(outputIndex);
+    if (existing?.type === "text") return existing;
+    const block: Extract<Block, { type: "text" }> = {
+      type: "text",
+      idx: nextBlockIdx++,
+      text: "",
+    };
+    blockMap.set(outputIndex, block);
+    return block;
+  };
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += new TextDecoder().decode(value);
+      const lines = buf.split("\n");
+      buf = lines.pop() ?? "";
+
+      for (const line of lines) {
+        if (line.startsWith("event: ")) {
+          currentEvent = line.slice(7).trim();
+          continue;
+        }
+        if (!line.startsWith("data: ")) {
+          if (line === "") currentEvent = "";
+          continue;
+        }
+
+        const raw = line.slice(6).trim();
+        if (raw === "[DONE]") continue;
+
+        let data: Record<string, unknown>;
+        try { data = JSON.parse(raw) as Record<string, unknown>; } catch { continue; }
+
+        const evType = (data.type as string | undefined) ?? currentEvent;
+        const outputIndex = (data.output_index as number | undefined) ?? 0;
+
+        switch (evType) {
+          case "response.output_item.added": {
+            const item = data.item as Record<string, unknown> | undefined;
+            if (item?.type === "function_call") {
+              blockMap.set(outputIndex, {
+                type: "tool",
+                idx: nextBlockIdx++,
+                id: (item.call_id as string | undefined) ?? `toolu_${outputIndex}`,
+                name: (item.name as string | undefined) ?? "",
+                args: "",
+              });
+            }
+            break;
+          }
+
+          case "response.output_text.delta": {
+            const delta = data.delta as string | undefined;
+            if (delta) ensureTextBlock(outputIndex).text += delta;
+            break;
+          }
+
+          case "response.output_text.done": {
+            const text = data.text as string | undefined;
+            if (text !== undefined) ensureTextBlock(outputIndex).text = text;
+            break;
+          }
+
+          case "response.function_call_arguments.delta": {
+            const delta = data.delta as string | undefined;
+            const block = blockMap.get(outputIndex);
+            if (delta && block?.type === "tool") block.args += delta;
+            break;
+          }
+
+          case "response.output_item.done": {
+            const item = data.item as Record<string, unknown> | undefined;
+            const block = blockMap.get(outputIndex);
+            if (item?.type === "function_call" && block?.type === "tool") {
+              if (typeof item.call_id === "string") block.id = item.call_id;
+              if (typeof item.name === "string") block.name = item.name;
+              if (typeof item.arguments === "string") block.args = item.arguments;
+            }
+            break;
+          }
+
+          case "response.completed": {
+            const response = data.response as Record<string, unknown> | undefined;
+            const usage = response?.usage as Record<string, unknown> | undefined;
+            if (typeof usage?.output_tokens === "number") outputTokens = usage.output_tokens;
+            break;
+          }
+
+          case "response.failed":
+            throw new Error(codexFailureMessage(data));
+        }
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const content = [...blockMap.values()]
+    .sort((a, b) => a.idx - b.idx)
+    .map((block) => {
+      if (block.type === "text") return { type: "text", text: block.text };
+      let input: unknown = {};
+      try { input = block.args ? JSON.parse(block.args) : {}; } catch { input = {}; }
+      return { type: "tool_use", id: block.id, name: block.name, input };
+    });
+
+  return {
+    id: messageId,
+    type: "message",
+    role: "assistant",
+    content,
+    model: originalModel,
+    stop_reason: content.some((block) => block.type === "tool_use") ? "tool_use" : "end_turn",
+    stop_sequence: null,
+    usage: { input_tokens: estimatedInputTokens, output_tokens: outputTokens },
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -763,13 +1111,24 @@ export async function handleMessagesViaOpenAI(
 
   const originalModel = body.model;
   const isCodex = isCodexOAuthToken(session.token);
-  const upstreamReq = isCodex ? toCodexRequest(body) : toOpenAIRequest(body);
+  const codexContext = isCodex ? trimCodexBodyForContext(body) : null;
+  const upstreamBody = codexContext?.body ?? body;
+  if (codexContext?.trimmed) {
+    console.warn(
+      `[llm-gateway] Codex context trimmed for ${originalModel}: ` +
+      `${codexContext.beforeChars} -> ${codexContext.afterChars} chars`,
+    );
+  }
+  const upstreamReq = isCodex ? toCodexRequest(upstreamBody) : toOpenAIRequest(upstreamBody);
   const messageId = `msg_${Date.now().toString(36)}`;
-  const estimatedInputTokens = Math.ceil(JSON.stringify(body.messages).length / 4);
+  const estimatedInputTokens = Math.ceil(JSON.stringify(upstreamBody.messages).length / 4);
 
   const doFetch = (token: string) => {
     if (isCodex) {
-      return fetch(CODEX_RESPONSES_URL, {
+      const codexRequest = prepareCodexResponsesRequest(
+        upstreamReq as CodexResponsesRequestInput,
+      );
+      return fetch(codexRequest.url, {
         method: "POST",
         headers: {
           Authorization: `Bearer ${token}`,
@@ -778,7 +1137,7 @@ export async function handleMessagesViaOpenAI(
           "User-Agent": "opencode/0.1.0",
           session_id: `codex_${Date.now().toString(36)}`,
         },
-        body: JSON.stringify(upstreamReq),
+        body: JSON.stringify(codexRequest.body),
         // @ts-expect-error Node 18+ supports duplex for streaming
         duplex: "half",
         signal: c.req.raw.signal,
@@ -799,10 +1158,13 @@ export async function handleMessagesViaOpenAI(
 
   let upstream: Response;
   try {
-    upstream = await doFetch(session.token);
+    upstream = await fetchUpstreamWithRetry(() => doFetch(session.token));
   } catch (err) {
-    if ((err as { name?: string }).name === "AbortError") return new Response(null, { status: 499 });
-    throw err;
+    if (abortError(err)) return new Response(null, { status: 499 });
+    return c.json(
+      anthropicGatewayError(`Upstream fetch failed: ${upstreamFetchErrorMessage(err)}`),
+      502,
+    );
   }
 
   // 401 → attempt OAuth token refresh + retry once
@@ -812,10 +1174,13 @@ export async function handleMessagesViaOpenAI(
     if (newToken) {
       if (session.gatewayToken) updateSessionToken(session.gatewayToken, newToken);
       try {
-        upstream = await doFetch(newToken);
+        upstream = await fetchUpstreamWithRetry(() => doFetch(newToken));
       } catch (err) {
-        if ((err as { name?: string }).name === "AbortError") return new Response(null, { status: 499 });
-        throw err;
+        if (abortError(err)) return new Response(null, { status: 499 });
+        return c.json(
+          anthropicGatewayError(`Upstream fetch failed: ${upstreamFetchErrorMessage(err)}`),
+          502,
+        );
       }
     }
   }
@@ -828,11 +1193,7 @@ export async function handleMessagesViaOpenAI(
     });
   }
 
-  // Codex OAuth Responses API always streams in this gateway path. Some Claude
-  // clients/subagents still send non-streaming Anthropic requests; return a
-  // translated Anthropic SSE stream rather than trying to parse Codex SSE as JSON
-  // (which produced 500s: Unexpected token 'e', "event: res"...).
-  if (isCodex && upstream.body) {
+  if (body.stream && isCodex && upstream.body) {
     const stream = translateCodexStreamToAnthropic(
       upstream.body,
       originalModel,
@@ -849,10 +1210,31 @@ export async function handleMessagesViaOpenAI(
     });
   }
 
+  // Codex OAuth Responses API streams even for requests where the Anthropic
+  // client expects a non-streaming JSON message. In that case collect the SSE
+  // upstream and return a normal Anthropic Messages JSON response.
+  if (isCodex && upstream.body) {
+    try {
+      return c.json(
+        await codexStreamToAnthropicResponse(
+          upstream.body,
+          originalModel,
+          messageId,
+          estimatedInputTokens,
+        ),
+      );
+    } catch (err) {
+      return c.json(anthropicGatewayError(err instanceof Error ? err.message : String(err)), 502);
+    }
+  }
+
   if (body.stream && upstream.body) {
-    const stream = isCodex
-      ? translateCodexStreamToAnthropic(upstream.body, originalModel, messageId, estimatedInputTokens)
-      : translateOpenAIStreamToAnthropic(upstream.body, originalModel, messageId, estimatedInputTokens);
+    const stream = translateOpenAIStreamToAnthropic(
+      upstream.body,
+      originalModel,
+      messageId,
+      estimatedInputTokens,
+    );
     return new Response(stream, {
       status: 200,
       headers: {

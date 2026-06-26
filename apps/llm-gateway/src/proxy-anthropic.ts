@@ -16,9 +16,18 @@ const PASSTHROUGH_RESPONSE_HEADERS = [
   "retry-after",
 ] as const;
 
-export async function handleMessages(c: Context): Promise<Response> {
+function gatewayTokenFromRequest(c: Context): string | null {
   const auth = c.req.header("authorization") ?? "";
-  const gatewayToken = auth.startsWith("Bearer gw-") ? auth.slice("Bearer ".length) : null;
+  if (auth.startsWith("Bearer gw-")) return auth.slice("Bearer ".length);
+
+  const apiKey = c.req.header("x-api-key") ?? "";
+  if (apiKey.startsWith("gw-")) return apiKey;
+
+  return null;
+}
+
+export async function handleMessages(c: Context): Promise<Response> {
+  const gatewayToken = gatewayTokenFromRequest(c);
   if (!gatewayToken) return c.json({ error: "unauthorized" }, 403);
 
   const session = await lookupToken(gatewayToken);
@@ -37,13 +46,13 @@ export async function handleMessages(c: Context): Promise<Response> {
   const body = await c.req.raw.arrayBuffer();
 
   const requestHeaders: Record<string, string> = {
-    "x-api-key": session.token,
     "anthropic-version": c.req.header("anthropic-version") ?? "2023-06-01",
   };
   for (const h of PASSTHROUGH_REQUEST_HEADERS) {
     const v = c.req.header(h);
     if (v !== undefined) requestHeaders[h] = v;
   }
+  requestHeaders["x-api-key"] = session.token;
 
   let upstream: Response;
   try {
