@@ -1,3 +1,18 @@
+> [!WARNING]
+> **DEPRECATED — merged into [`rhanka/h2a`](https://github.com/rhanka/h2a) (2026-07).**
+>
+> Sentropic Remote has been consolidated into the single **h2a** CLI. There is no
+> longer a `remote` product or `remote` name.
+>
+> - The CLI (`@sentropic/remote-cli`, deprecated on npm) → **`@sentropic/h2a`**.
+>   Use the global verbs `h2a run` / `h2a attach` / `h2a stop` / `h2a logs` /
+>   `h2a workspace` / `h2a resume`.
+> - The heavy runtime (sessions / k8s / tunnel, `node-pty` + `aws-sdk`) →
+>   **`@sentropic/h2a-runtime`** (installed separately; lazily loaded by `h2a`).
+>
+> This repository is kept for history only; active development happens in
+> `rhanka/h2a`. Do not open new work here.
+
 # Sentropic Remote
 
 Kubernetes-native orchestration for delegated CLI sessions.
