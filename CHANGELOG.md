@@ -289,7 +289,7 @@ get the same Claude Code skills & plugins as local ones.
 - **`remote plugin sync-skills`** `[--pod <name>|--all] [--dry-run] [--remote <url>]`
   — propagates the local Claude Code skill/plugin state into a Pod's
   `$HOME/.claude/` so delegated/remote claude sessions have the same
-  capabilities (superpowers, track, the h2a skill, graphify, sent-tech-design).
+  capabilities (superpowers, track, the h2a skill, engram, sent-tech-design).
   Deterministic "copy the resolved cache" approach (the marketplace-reinstall
   fork is documented but not the default).
 - **Whitelist-only, never leaks auth**: transfers exactly `.claude/skills`,

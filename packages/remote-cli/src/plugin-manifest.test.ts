@@ -251,9 +251,9 @@ describe("parseNpmLsVersions", () => {
 describe("parseRegisteredMcpServers", () => {
   it("unions Claude-style JSON mcpServers names", () => {
     const claude = JSON.stringify({ mcpServers: { track: {}, h2a: {} } });
-    const agy = JSON.stringify({ mcpServers: { graphify: {} } });
+    const agy = JSON.stringify({ mcpServers: { engram: {} } });
     expect(parseRegisteredMcpServers({ json: [claude, agy] })).toEqual([
-      "graphify",
+      "engram",
       "h2a",
       "track",
     ]);

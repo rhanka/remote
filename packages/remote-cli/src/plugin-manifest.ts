@@ -5,7 +5,7 @@
  * CREDS_HASH_FILE), and DIFF it against what a Pod actually has installed.
  *
  * Why a manifest at all: MCP servers + plugin CLIs (track, h2a, harness,
- * graphify, skills) baked/installed into Pods drift away from the LOCAL
+ * engram, skills) baked/installed into Pods drift away from the LOCAL
  * source-of-truth — a Pod restart loses globally-installed plugins, a re-pin
  * bumps the local version, and nothing today DETECTS the gap (`plugin ls`
  * prints `REMOTE ?`). The manifest is the canonical "what every Pod SHOULD have"
